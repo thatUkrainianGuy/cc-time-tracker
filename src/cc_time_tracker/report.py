@@ -3,6 +3,7 @@
 
 import csv
 import json
+import os
 import sys
 from datetime import datetime, timezone, timedelta
 from collections import defaultdict
@@ -11,9 +12,12 @@ from cc_time_tracker import __version__, sync
 from cc_time_tracker.common import (
     SESSIONS_FILE, ACTIVE_FILE, EVENT_START, EVENT_END,
     load_jsonl, acquire_lock, rewrite_jsonl,
-    coerce_float, csv_safe, strip_control,
+    coerce_float, coerce_int, csv_safe, strip_control, pid_alive,
     BOLD, DIM, GREEN, CYAN, YELLOW, RED, RESET, UNDERLINE,
 )
+from cc_time_tracker.active_time import active_seconds, session_timestamps
+
+IDLE_WARN_SECONDS = max(coerce_int(os.environ.get("CC_TIME_IDLE_WARN"), 3600) or 3600, 1)
 
 
 # Display caps for attacker-controllable strings printed to the terminal.
@@ -152,6 +156,12 @@ def print_daily_breakdown(days: dict[str, dict[str, float]]):
             print(f"    {safe_proj:<20} {format_duration(dur):>10}  {DIM}{bar}{RESET}")
 
 
+def process_gone(record: dict) -> bool:
+    """True when the record's pid is definitely dead; False if alive or no pid."""
+    pid = coerce_int(record.get("pid"))
+    return pid is not None and pid > 0 and not pid_alive(pid)
+
+
 def print_active_sessions(active: list[dict] | None = None):
     print_header("Active Sessions")
 
@@ -169,11 +179,24 @@ def print_active_sessions(active: list[dict] | None = None):
         project = strip_control(s.get("project", "unknown"), max_len=_DISPLAY_PROJECT_MAX)
         sid_short = strip_control(s.get("session_id", "???"), max_len=12)
         cwd = strip_control(s.get("cwd", ""), max_len=_DISPLAY_CWD_MAX)
-        print(
-            f"  {GREEN}●{RESET} {BOLD}{project}{RESET}"
+        gone = process_gone(s)
+        line = (
+            f"  {RED if gone else GREEN}●{RESET} {BOLD}{project}{RESET}"
             f"  {YELLOW}{format_duration(elapsed)}{RESET} elapsed"
-            f"  {DIM}({sid_short}…){RESET}"
         )
+        # Full transcript read: fine for the CLI; the menubar doesn't call this.
+        ts = session_timestamps(str(s.get("session_id") or ""), str(s.get("cwd") or ""))
+        if ts and start_ts:
+            line += f", {format_duration(active_seconds(ts, start_ts, now))} active"
+            idle = now - max(ts)
+            if idle > IDLE_WARN_SECONDS:
+                color = RED if idle > 4 * IDLE_WARN_SECONDS else YELLOW
+                line += f"  {color}idle {format_duration(idle)}{RESET}"
+            else:
+                line += f"  {DIM}last activity {format_duration(idle)} ago{RESET}"
+        if gone:
+            line += f"  {RED}process gone, no end recorded{RESET}"
+        print(line + f"  {DIM}({sid_short}…){RESET}")
         print(f"    {DIM}{cwd}{RESET}")
 
 
@@ -191,8 +214,9 @@ def print_orphans(records: list[dict], active: list[dict] | None = None):
 
     if active is None:
         active = load_jsonl(ACTIVE_FILE)
-    active_ids = {a.get("session_id") for a in active}
-    orphans = {sid: r for sid, r in starts.items() if sid not in active_ids}
+    # An active record whose process died is an orphan too: no end will come.
+    live_ids = {a.get("session_id") for a in active if not process_gone(a)}
+    orphans = {sid: r for sid, r in starts.items() if sid not in live_ids}
 
     if not orphans:
         print(f"  {GREEN}No orphaned sessions — all clean!{RESET}")

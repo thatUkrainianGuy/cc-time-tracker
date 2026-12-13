@@ -109,6 +109,8 @@ All three track independently. The report sums A+C under "my-app" and B under "a
 ## Edge Cases
 
 - **Crashed sessions** (no SessionEnd): Auto-cleaned on the next SessionStart. Each active session records its parent pid; if that process is gone, the session is closed out as a completed record (`reason: "orphan_cleanup"`, window = start → cleanup time, billed as active time) and *does* count in totals. Records without a pid (legacy) fall back to a 24h age threshold. View leftovers with `cc-time-report orphans`.
+- **Idle open sessions**: `cc-time-report active` shows each session's active time and last transcript activity, and marks it `idle 33h 44m` once the last event is older than 1 hour (`CC_TIME_IDLE_WARN=<seconds>` to change).
+- **Dead process, still active**: if an active session's pid is gone, `active` marks it `process gone, no end recorded` and `orphans` lists it.
 - **`/clear` or context compaction**: SessionStart fires again with `source: "clear"` or `"compact"`. The existing active session is effectively re-started.
 - **`/resume`**: SessionStart fires with `source: "resume"`. Tracked as a new timing segment.
 - **Timeout safety**: Both hooks have 5s timeout (SessionEnd default is only 1.5s — we override it). Writing JSONL is <1ms; reading transcript timestamps takes ~0.1s per 15 MB and happens before the lock is taken.

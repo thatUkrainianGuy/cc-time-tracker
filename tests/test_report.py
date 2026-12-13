@@ -3,6 +3,7 @@
 import io
 import json
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 
 from cc_time_tracker.report import (
     aggregate_by_project,
@@ -137,3 +138,96 @@ def test_merge_tolerates_absent_sync_cursor(tmp_path, monkeypatch):
 
     assert report.merge_project_sessions(sessions_file, "old", "new") == 1
     assert not cursor_file.exists()
+
+
+# --- active sessions: idle mark, dead pid ---------------------------------
+
+import importlib
+import os
+import subprocess
+import time
+
+from cc_time_tracker import report
+
+
+def _dead_pid() -> int:
+    p = subprocess.Popen(["true"])
+    p.wait()
+    return p.pid
+
+
+def _write_transcript(projects_dir, sid, cwd, timestamps):
+    slug = "".join(c if c.isalnum() else "-" for c in cwd)
+    d = projects_dir / slug
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / f"{sid}.jsonl", "w") as f:
+        for t in timestamps:
+            iso = datetime.fromtimestamp(t, timezone.utc).isoformat()
+            f.write(json.dumps({"timestamp": iso}) + "\n")
+
+
+def _active_output(active):
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        report.print_active_sessions(active)
+    return buf.getvalue()
+
+
+def _rec(sid, start, pid=None):
+    r = {"session_id": sid, "project": "p", "cwd": "/w/p", "timestamp_unix": start}
+    if pid is not None:
+        r["pid"] = pid
+    return r
+
+
+def test_active_idle_over_threshold(_isolated_projects_dir, monkeypatch):
+    monkeypatch.setattr(report, "IDLE_WARN_SECONDS", 3600)
+    now = time.time()
+    start = now - 34 * 3600
+    _write_transcript(_isolated_projects_dir, "s1", "/w/p", [start + 10, start + 70, start + 3610])
+    out = _active_output([_rec("s1", start, os.getpid())])
+    assert "idle 32h 59m" in out
+    assert "16m 0s active" in out  # 60s + 3540s capped at 900s
+    assert "process gone" not in out
+
+
+def test_active_idle_under_threshold(_isolated_projects_dir, monkeypatch):
+    monkeypatch.setattr(report, "IDLE_WARN_SECONDS", 3600)
+    now = time.time()
+    _write_transcript(_isolated_projects_dir, "s1", "/w/p", [now - 600, now - 300])
+    out = _active_output([_rec("s1", now - 900, os.getpid())])
+    assert "idle" not in out
+    assert "last activity 5m" in out
+
+
+def test_active_missing_transcript_shows_elapsed_only():
+    out = _active_output([_rec("nope", time.time() - 7200)])
+    assert "elapsed" in out
+    assert "idle" not in out and "active" not in out.split("elapsed", 1)[1]
+
+
+def test_idle_warn_env_override_and_clamp(monkeypatch):
+    try:
+        monkeypatch.setenv("CC_TIME_IDLE_WARN", "120")
+        assert importlib.reload(report).IDLE_WARN_SECONDS == 120
+        monkeypatch.setenv("CC_TIME_IDLE_WARN", "-5")
+        assert importlib.reload(report).IDLE_WARN_SECONDS == 1
+        monkeypatch.setenv("CC_TIME_IDLE_WARN", "junk")
+        assert importlib.reload(report).IDLE_WARN_SECONDS == 3600
+    finally:
+        monkeypatch.delenv("CC_TIME_IDLE_WARN")
+        importlib.reload(report)
+
+
+def test_dead_pid_marked_and_listed_as_orphan():
+    start = time.time() - 600
+    dead = _rec("dead1", start, _dead_pid())
+    alive = _rec("live1", start, os.getpid())
+    assert "process gone, no end recorded" in _active_output([dead])
+
+    records = [dict(r, event="start") for r in (dead, alive)]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        report.print_orphans(records, [dead, alive])
+    out = buf.getvalue()
+    assert "dead1" in out and "live1" not in out
